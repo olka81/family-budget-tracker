@@ -5,6 +5,7 @@
 @using System.Security.Claims
 @using FamilyBudget.Services
 @inject PurchaseService PurchaseService
+@inject NavigationManager Navigation
 @inject IJSRuntime JS
 
 <PageTitle>Purchases</PageTitle>
@@ -18,7 +19,7 @@
 else
 {
     <p>
-        <a class="btn btn-primary" href="purchases/new">New purchase</a>
+        <a class="btn btn-primary" href="@NewPurchaseUrl()">New purchase</a>
     </p>
 
     <div class="d-flex flex-wrap align-items-end gap-2 mb-3">
@@ -65,6 +66,7 @@ else
                         <th class="text-end">Quantity</th>
                         <th class="text-end">Total</th>
                         <th>Notes</th>
+                        <th></th>
                     </tr>
                 </thead>
                 <tbody>
@@ -81,6 +83,7 @@ else
                             <td class="text-end">@DecimalFormat.Quantity(purchase.Quantity)</td>
                             <td class="text-end">@DecimalFormat.Money(purchase.LineTotal)</td>
                             <td>@purchase.Notes</td>
+                            <td><a href="@EditUrl(purchase.Id)">Edit</a></td>
                         </tr>
                     }
                 </tbody>
@@ -103,7 +106,18 @@ else
     [SupplyParameterFromQuery(Name = "correctedDate")]
     private string? CorrectedDateText { get; set; }
 
+    // The period to show. Strings for the same reason; an invalid period means the current month.
+    [SupplyParameterFromQuery(Name = "from")]
+    private string? FromText { get; set; }
+
+    [SupplyParameterFromQuery(Name = "to")]
+    private string? ToText { get; set; }
+
     private int userId;
+    private Period? requestedPeriod;
+
+    // The period last loaded; the links carry this one, not unapplied edits in the inputs.
+    private Period? shownPeriod;
     private DateOnly? correctedDate;
     private DateOnly? from;
     private DateOnly? to;
@@ -124,6 +138,25 @@ else
             CorrectedDateText, DateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var date)
             ? date
             : null;
+
+        requestedPeriod = PeriodQuery.Parse(FromText, ToText);
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        // The URL changed while the page was open (back/forward, the "Purchases" menu link):
+        // load the period it asks for. Before the first load (shownPeriod is null)
+        // OnAfterRenderAsync does it; after "Show" the period is already loaded.
+        if (shownPeriod is null)
+        {
+            return;
+        }
+
+        var period = requestedPeriod ?? await CurrentMonthAsync();
+        if (period != shownPeriod)
+        {
+            await LoadAsync(period);
+        }
     }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
@@ -133,17 +166,28 @@ else
             return;
         }
 
+        var period = requestedPeriod ?? await CurrentMonthAsync();
+        await LoadAsync(period);
+        StateHasChanged();
+    }
+
+    private async Task<Period> CurrentMonthAsync()
+    {
         // JS interop works only after the first interactive render.
         var today = DateOnly.ParseExact(
             await JS.InvokeAsync<string>("familyBudget.getLocalDate"), DateFormat, CultureInfo.InvariantCulture);
 
-        var firstDay = new DateOnly(today.Year, today.Month, 1);
-        var lastDay = new DateOnly(today.Year, today.Month, DateTime.DaysInMonth(today.Year, today.Month));
-        from = firstDay;
-        to = lastDay;
+        return new Period(
+            new DateOnly(today.Year, today.Month, 1),
+            new DateOnly(today.Year, today.Month, DateTime.DaysInMonth(today.Year, today.Month)));
+    }
 
-        purchases = await PurchaseService.GetForPeriodAsync(userId, firstDay, lastDay);
-        StateHasChanged();
+    private async Task LoadAsync(Period period)
+    {
+        purchases = await PurchaseService.GetForPeriodAsync(userId, period.From, period.To);
+        shownPeriod = period;
+        from = period.From;
+        to = period.To;
     }
 
     private async Task ShowAsync()
@@ -169,13 +213,26 @@ else
         busy = true;
         try
         {
-            purchases = await PurchaseService.GetForPeriodAsync(userId, fromDate, toDate);
+            var period = new Period(fromDate, toDate);
+            await LoadAsync(period);
+
+            // Keep the period in the URL, so that a reload or "Back" shows it again.
+            // Replacing the entry also drops an old "correctedDate" message.
+            Navigation.NavigateTo(PurchaseFormHelpers.ListUrl(period), replace: true);
         }
         finally
         {
             busy = false;
         }
     }
+
+    private string NewPurchaseUrl() =>
+        shownPeriod is { } period ? $"purchases/new?{PeriodQuery.ToQuery(period)}" : "purchases/new";
+
+    private string EditUrl(int purchaseId) =>
+        shownPeriod is { } period
+            ? $"purchases/{purchaseId}?{PeriodQuery.ToQuery(period)}"
+            : $"purchases/{purchaseId}";
 
     private static string FormatDate(DateOnly date) => date.ToString(DateFormat, CultureInfo.InvariantCulture);
 }

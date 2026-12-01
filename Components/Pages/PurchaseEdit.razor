@@ -1,0 +1,426 @@
+@page "/purchases/{Id:int}"
+@rendermode InteractiveServer
+@attribute [Authorize]
+@using System.Security.Claims
+@using FamilyBudget.Models
+@using FamilyBudget.Services
+@using static FamilyBudget.Services.PurchaseFormHelpers
+@inject PurchaseService PurchaseService
+@inject StoreService StoreService
+@inject ProductService ProductService
+@inject CategoryService CategoryService
+@inject FamilyGroupService GroupService
+@inject NavigationManager Navigation
+
+<PageTitle>Edit purchase</PageTitle>
+
+<h1>Edit purchase</h1>
+
+@if (!loaded)
+{
+    <p><em>Loading...</em></p>
+}
+else if (notFound)
+{
+    <p>Purchase not found.</p>
+    <p><a href="@ListUrl(period)">Back to purchases</a></p>
+}
+else
+{
+    @if (formErrors.Count > 0)
+    {
+        <div class="alert alert-warning" role="alert">
+            @foreach (var error in formErrors)
+            {
+                <div>@error</div>
+            }
+        </div>
+    }
+
+    <div class="d-flex flex-wrap align-items-start gap-3 mb-3">
+        <div>
+            <label class="form-label mb-0" for="purchase-date">Date</label>
+            <input id="purchase-date" type="date" max="9999-12-31" class="form-control" @bind="date" />
+        </div>
+        <div>
+            <label class="form-label mb-0" for="purchase-store">Store</label>
+            <select id="purchase-store" class="form-select" @bind="storeChoice">
+                <option value="@NoStore">— no store —</option>
+                @foreach (var store in stores)
+                {
+                    <option @key="store.Id" value="@IdText(store.Id)">@store.Name</option>
+                }
+                <option value="@NewStore">+ New store…</option>
+            </select>
+            @if (storeChoice == NewStore)
+            {
+                <input class="form-control mt-1" placeholder="Store name" aria-label="Store name"
+                       @bind="newStoreName" @bind:event="oninput" />
+            }
+        </div>
+        <div>
+            <label class="form-label mb-0" for="purchase-buyer">Buyer</label>
+            <select id="purchase-buyer" class="form-select" @bind="buyerChoice">
+                @foreach (var member in members)
+                {
+                    <option @key="member.UserId" value="@IdText(member.UserId)">@member.Email</option>
+                }
+                @if (formerBuyer is { } former)
+                {
+                    @* The buyer of the purchase is no longer a member; shown so that the
+                       selected option matches the bound value. Saving it gives BuyerNotInGroup. *@
+                    <option @key="former.UserId" value="@IdText(former.UserId)">@FormerBuyerLabel(former)</option>
+                }
+            </select>
+        </div>
+        <div>
+            <label class="form-label mb-0" for="purchase-payment">Payment</label>
+            <select id="purchase-payment" class="form-select" @bind="paymentMethod">
+                <option value="@PaymentMethod.Card">Card</option>
+                <option value="@PaymentMethod.Cash">Cash</option>
+            </select>
+        </div>
+    </div>
+
+    <datalist id="known-products">
+        @foreach (var product in knownProducts.Values)
+        {
+            <option @key="product.Id" value="@product.Name"></option>
+        }
+    </datalist>
+
+    <div class="d-flex flex-wrap align-items-start gap-3 mb-3">
+        <div>
+            <label class="form-label mb-0" for="purchase-product">Product</label>
+            <input id="purchase-product" class="form-control" list="known-products" autocomplete="off"
+                   @bind="productName" @bind:event="oninput" />
+        </div>
+        <div>
+            <label class="form-label mb-0" for="purchase-category">Category</label>
+            @if (FindKnownProduct() is { } known)
+            {
+                <span id="purchase-category" class="form-control-plaintext">@CategoryNameOf(known)</span>
+            }
+            else
+            {
+                <select id="purchase-category" class="form-select" @bind="categoryChoice">
+                    <option value="">— no category —</option>
+                    @foreach (var category in categories)
+                    {
+                        <option @key="category.Id" value="@IdText(category.Id)">@category.Label</option>
+                    }
+                </select>
+            }
+        </div>
+        <div>
+            <label class="form-label mb-0" for="purchase-price">Price</label>
+            <input id="purchase-price" class="form-control" autocomplete="off"
+                   @bind="priceText" @bind:event="oninput" />
+            @if (priceError is not null)
+            {
+                <div class="text-danger small">@priceError</div>
+            }
+        </div>
+        <div>
+            <label class="form-label mb-0" for="purchase-quantity">Quantity</label>
+            <input id="purchase-quantity" class="form-control" autocomplete="off"
+                   @bind="quantityText" @bind:event="oninput" />
+            @if (quantityError is not null)
+            {
+                <div class="text-danger small">@quantityError</div>
+            }
+        </div>
+        <div>
+            <label class="form-label mb-0" for="purchase-notes">Notes</label>
+            <input id="purchase-notes" class="form-control" autocomplete="off"
+                   @bind="notes" @bind:event="oninput" />
+        </div>
+    </div>
+
+    @if (LineTotal() is { } total)
+    {
+        <p><strong>Total: @total</strong></p>
+    }
+
+    <p>
+        <button class="btn btn-primary" disabled="@busy" @onclick="SaveAsync">Save</button>
+        <a class="btn btn-secondary" href="@ListUrl(period)">Cancel</a>
+        <button class="btn btn-outline-danger" disabled="@busy" @onclick="AskDelete">Delete</button>
+    </p>
+
+    @if (confirmingDelete)
+    {
+        <div class="alert alert-danger d-flex flex-wrap align-items-center gap-2" role="alert">
+            <span>Delete this purchase?</span>
+            <button class="btn btn-sm btn-danger" disabled="@busy" @onclick="DeleteAsync">Yes</button>
+            <button class="btn btn-sm btn-secondary" disabled="@busy" @onclick="CancelDelete">No</button>
+        </div>
+    }
+}
+
+@code {
+    // Values of the store <select> that are not store ids.
+    private const string NoStore = "";
+    private const string NewStore = "new";
+
+    private const string NotFoundMessage = "Purchase not found.";
+
+    [Parameter]
+    public int Id { get; set; }
+
+    [CascadingParameter]
+    private Task<AuthenticationState> AuthenticationStateTask { get; set; } = default!;
+
+    // The period shown in the list, to return to it. Strings: malformed values are ignored.
+    [SupplyParameterFromQuery(Name = "from")]
+    private string? FromText { get; set; }
+
+    [SupplyParameterFromQuery(Name = "to")]
+    private string? ToText { get; set; }
+
+    private Period? period;
+
+    private int userId;
+    private bool loaded;
+    private bool notFound;
+    private bool busy;
+    private bool confirmingDelete;
+
+    private IReadOnlyList<StoreInfo> stores = [];
+    private IReadOnlyList<GroupMember> members = [];
+    private IReadOnlyList<CategoryOption> categories = [];
+
+    // A buyer who is no longer a member of the group; Email may be null.
+    private record FormerBuyer(int UserId, string? Email);
+
+    // The purchase's buyer when they are no longer a member of the group, otherwise null.
+    private FormerBuyer? formerBuyer;
+
+    // Key: the normalized name, as stored.
+    private Dictionary<string, ProductInfo> knownProducts = [];
+
+    // Text fields hold exactly what the user typed (null after a cleared input).
+    private DateOnly? date;
+    private string? storeChoice = NoStore;
+    private string? newStoreName;
+    private string? buyerChoice;
+    private PaymentMethod paymentMethod = PaymentMethod.Card;
+    private string? productName;
+    private string? categoryChoice = "";
+    private string? priceText;
+    private string? quantityText;
+    private string? notes;
+
+    private string? priceError;
+    private string? quantityError;
+    private readonly List<string> formErrors = [];
+
+    protected override async Task OnInitializedAsync()
+    {
+        // The user id comes from the authentication state only, never from user input.
+        var authState = await AuthenticationStateTask;
+        userId = int.Parse(authState.User.FindFirstValue(ClaimTypes.NameIdentifier)!);
+    }
+
+    protected override void OnParametersSet()
+    {
+        period = PeriodQuery.Parse(FromText, ToText);
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender)
+        {
+            return;
+        }
+
+        // Loaded after the first interactive render, as in the new purchase form,
+        // so that the prerender does not query the database a second time.
+        var found = await PurchaseService.GetAsync(userId, Id);
+        if (found.Status != PurchaseStatus.Ok)
+        {
+            notFound = true;
+            loaded = true;
+            StateHasChanged();
+            return;
+        }
+
+        var purchase = found.Purchase!;
+
+        stores = await StoreService.GetAllAsync(userId);
+        members = await GroupService.GetMembersAsync(userId);
+        knownProducts = (await ProductService.GetAllAsync(userId)).ToDictionary(p => p.Name);
+        categories = FlattenCategories(await CategoryService.GetTreeAsync(userId));
+
+        formerBuyer = members.Any(m => m.UserId == purchase.BuyerUserId)
+            ? null
+            : new FormerBuyer(purchase.BuyerUserId, purchase.BuyerEmail);
+
+        date = purchase.Date;
+        storeChoice = purchase.StoreId is { } storeId ? IdText(storeId) : NoStore;
+        buyerChoice = IdText(purchase.BuyerUserId);
+        paymentMethod = purchase.PaymentMethod;
+        productName = purchase.ProductName;
+        priceText = DecimalFormat.Money(purchase.Price);
+        quantityText = DecimalFormat.Quantity(purchase.Quantity);
+        notes = purchase.Notes;
+
+        loaded = true;
+        StateHasChanged();
+    }
+
+    private static string FormerBuyerLabel(FormerBuyer buyer) =>
+        buyer.Email is null ? "(left the group)" : $"{buyer.Email} (left the group)";
+
+    private ProductInfo? FindKnownProduct() =>
+        knownProducts.GetValueOrDefault(NameNormalizer.Normalize(productName));
+
+    private string CategoryNameOf(ProductInfo product) =>
+        categories.FirstOrDefault(c => c.Id == product.CategoryId)?.Name ?? "no category";
+
+    // Display only: shown when price and quantity both parse.
+    private string? LineTotal()
+    {
+        if (!DecimalInput.TryParse(priceText, out var price) || !DecimalInput.TryParse(quantityText, out var quantity))
+        {
+            return null;
+        }
+
+        try
+        {
+            return DecimalFormat.Money(price * quantity);
+        }
+        catch (OverflowException)
+        {
+            // Absurdly long numbers; the service rejects them on save.
+            return "—";
+        }
+    }
+
+    private async Task SaveAsync()
+    {
+        // A second click can arrive before the browser has disabled the button.
+        if (busy)
+        {
+            return;
+        }
+
+        busy = true;
+        var leavingPage = false;
+        try
+        {
+            leavingPage = await TrySaveAsync();
+        }
+        finally
+        {
+            // After a successful save the page stays busy until the navigation finishes.
+            busy = leavingPage;
+        }
+    }
+
+    // Returns true when the purchase was saved and the navigation to the list has started.
+    private async Task<bool> TrySaveAsync()
+    {
+        formErrors.Clear();
+        priceError = null;
+        quantityError = null;
+        confirmingDelete = false;
+
+        // Parsed values are passed on as they are, never rounded.
+        if (!DecimalInput.TryParse(priceText, out var price))
+        {
+            priceError = "Invalid price";
+        }
+
+        if (!DecimalInput.TryParse(quantityText, out var quantity))
+        {
+            quantityError = "Invalid quantity";
+        }
+
+        if (priceError is not null || quantityError is not null)
+        {
+            return false;
+        }
+
+        if (date is not { } purchaseDate)
+        {
+            formErrors.Add("Choose a date.");
+            return false;
+        }
+
+        if (storeChoice == NewStore && !await CreateStoreAsync())
+        {
+            return false;
+        }
+
+        // The category of a known product is only shown, never sent.
+        var categoryId = FindKnownProduct() is null ? ParseId(categoryChoice) : null;
+
+        var header = new PurchaseHeader(purchaseDate, ParseId(storeChoice), ParseId(buyerChoice), paymentMethod);
+        var item = new PurchaseItem(productName, categoryId, price, quantity, notes);
+        var result = await PurchaseService.UpdateAsync(userId, Id, header, item);
+
+        if (result.Status == PurchaseStatus.NotFound)
+        {
+            // Deleted meanwhile; the form stays, "Cancel" leads back to the list.
+            formErrors.Add(NotFoundMessage);
+            return false;
+        }
+
+        if (result.Status != PurchaseStatus.Ok)
+        {
+            formErrors.AddRange(result.Errors.Select(MessageFor));
+            return false;
+        }
+
+        Navigation.NavigateTo(ListUrl(period, result.DateCorrected ? result.SavedDate : null));
+        return true;
+    }
+
+    // Creates the new store and selects it, so that another "Save" does not create it again.
+    private async Task<bool> CreateStoreAsync()
+    {
+        var created = await StoreService.CreateAsync(userId, newStoreName);
+        if (created.Status != StoreStatus.Ok)
+        {
+            formErrors.Add("Store name must not be empty.");
+            return false;
+        }
+
+        stores = await StoreService.GetAllAsync(userId);
+        storeChoice = IdText(created.StoreId!.Value);
+        newStoreName = null;
+        return true;
+    }
+
+    private void AskDelete()
+    {
+        if (!busy)
+        {
+            confirmingDelete = true;
+        }
+    }
+
+    private void CancelDelete()
+    {
+        if (!busy)
+        {
+            confirmingDelete = false;
+        }
+    }
+
+    private async Task DeleteAsync()
+    {
+        if (busy)
+        {
+            return;
+        }
+
+        busy = true;
+
+        // Ok or NotFound: either way the purchase is gone, so back to the list. The page
+        // stays busy until the navigation finishes.
+        await PurchaseService.DeleteAsync(userId, Id);
+        Navigation.NavigateTo(ListUrl(period));
+    }
+}
