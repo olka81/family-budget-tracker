@@ -89,7 +89,8 @@ Moved up deliberately: without this step, any feature that touches the DB would 
    Done (PR #23, November 2026): create, rename, delete together with the subtree; the default set is seeded when a group is created, and existing groups got it from the data migration `SeedDefaultCategories`. Not done: moving a category to another parent (with the cycle check).
 3. Product and store services — a separate task before the purchase form, without their own pages. Products: find-or-create, rename, change category, delete (a product with purchases cannot be deleted). Stores: create, rename, delete. Product and store names are stored in lower case. ✅
    Done (PR #26, November 2026): the services and a shared name normalization (trim, collapse whitespace, lower case), with tests.
-4. Merging products (combining two products into one). Required; details when the task is specified.
+4. Merging products (combining several products into one). ✅
+   Done as two tasks (December 2026): the products page `/products` — a list with the category and the number of purchases, a filter, rename, change of category, delete of an unused product (PR #34); merging on this page (PR #35). Merge rules — spec 2.3. Not done: remembering the old names of merged products (backlog); a stores page (not needed for now).
 
 Order within the stage: 2 → 3 → 1; item 4 after the purchase form.
 

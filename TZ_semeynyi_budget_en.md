@@ -28,7 +28,9 @@ The primary goal is educational: deepen C# skills (ASP.NET Core, EF Core) and re
 - **Price and quantity:** the price is per unit; an item's spending = price × quantity. Quantity is fractional (up to thousandths) and strictly greater than zero. The price may be zero (a free item) or negative (a discount).
 - **Discounts** are carried over from the receipt as a separate line with a negative price. A discount on a specific item is a line of the same product, so it falls into that product's category. A discount that the receipt does not tie to any item is a product "скидка" (discount) with no category.
 - **Note** — each item has its own.
-- **Category** belongs to the product: the form lets the user choose it only for a new product; for a known product it is only shown.
+- **Category** belongs to the product: the form lets the user choose it only for a new product; for a known product it is only shown. A product's category can be changed on the products page.
+- **Products** — a separate page: the group's products with their category and number of purchases, search by part of the name, rename, change of category, delete of a product without purchases.
+- **Merging products:** several products can be merged into one. The user chooses which product is kept; all purchases of the others move to it, and the others are deleted. The kept product's name and category remain. A merge cannot be undone and runs after a confirmation that shows how many purchases will move. When a product is renamed to a name already taken, the page offers to merge it into the product that has that name. The old names of merged products are not remembered: entering such a name in the purchase form creates a new product.
 - **Date:** a date later than tomorrow (UTC) is replaced with tomorrow, and the user is told about the correction.
 - **Editing:** any field of a saved purchase can be changed. One item is edited at a time; a whole receipt cannot be changed at once.
 - **Deleting:** a saved purchase can be deleted after a confirmation.
