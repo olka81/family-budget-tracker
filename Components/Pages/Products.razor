@@ -19,7 +19,60 @@ else
 {
     @if (message is not null)
     {
-        <div class="alert alert-warning" role="status">@message</div>
+        <div class="alert @(messageIsSuccess ? "alert-success" : "alert-warning")" role="status">@message</div>
+    }
+
+    @if (selected.Count > 0)
+    {
+        <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+            @if (selected.Count == 1)
+            {
+                <span>Select at least two products to merge.</span>
+            }
+            <button class="btn btn-sm btn-outline-secondary" disabled="@busy" @onclick="ClearSelection">Clear selection</button>
+        </div>
+    }
+
+    @if (selected.Count >= 2)
+    {
+        <div class="card mb-3" style="max-width: 40rem">
+            <div class="card-body">
+                <h2 class="h5">Merge selected</h2>
+                <p class="small mb-2">
+                    Choose the product to keep. The purchases of the others move to it, and the others are deleted.
+                </p>
+                <table class="table table-sm mb-2">
+                    <thead>
+                        <tr>
+                            <th>Keep</th>
+                            <th>Product</th>
+                            <th class="text-end">Purchases</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var product in SelectedProducts())
+                        {
+                            <tr @key="product.Id">
+                                <td>
+                                    <input type="radio" class="form-check-input" name="merge-target"
+                                           aria-label="@($"Keep {product.Name}")"
+                                           checked="@(mergeTargetId == product.Id)" disabled="@busy"
+                                           @onchange="() => ChooseTarget(product.Id)" />
+                                </td>
+                                <td>@product.Name</td>
+                                <td class="text-end">@product.PurchaseCount</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+                <button class="btn btn-sm btn-warning" disabled="@(busy || mergeTargetId is null)"
+                        @onclick="AskPanelMerge">Merge…</button>
+                @if (pendingMerge is { FromPanel: true })
+                {
+                    @MergeConfirmation()
+                }
+            </div>
+        </div>
     }
 
     <div class="mb-2" style="max-width: 30rem">
@@ -46,6 +99,7 @@ else
             <table class="table table-sm align-top">
                 <thead>
                     <tr>
+                        <th></th>
                         <th>Product</th>
                         <th>Category</th>
                         <th class="text-end">Purchases</th>
@@ -56,14 +110,28 @@ else
                     @foreach (var product in shown)
                     {
                         <tr @key="product.Id">
+                            <td>
+                                <input type="checkbox" class="form-check-input" aria-label="@($"Select {product.Name}")"
+                                       checked="@selected.Contains(product.Id)" disabled="@busy"
+                                       @onchange="e => ToggleSelection(product.Id, e.Value is true)" />
+                            </td>
                             @if (editingId == product.Id)
                             {
                                 <td>
                                     <input class="form-control form-control-sm" autocomplete="off" aria-label="Product name"
-                                           @bind="editName" @bind:event="oninput" />
+                                           @bind="editName" @bind:event="oninput" @bind:after="HideMergeOffer" />
                                     @if (editError is not null)
                                     {
                                         <div class="text-danger small">@editError</div>
+                                    }
+                                    @if (mergeOffer is { } existing)
+                                    {
+                                        <button class="btn btn-sm btn-outline-warning mt-1" disabled="@busy"
+                                                @onclick="AskOfferMerge">Merge "@product.Name" into "@existing.Name"…</button>
+                                    }
+                                    @if (pendingMerge is { FromPanel: false })
+                                    {
+                                        @MergeConfirmation()
                                     }
                                 </td>
                                 <td>
@@ -119,7 +187,21 @@ else
     private string? editCategoryChoice;
     private string? editError;
 
+    // Merging. The selection survives filter changes and reloads (pruned on reload).
+    private HashSet<int> selected = [];
+    private int? mergeTargetId;
+
+    // The product that already has the name typed in the edit row, offered as a merge target.
+    private ProductUsageInfo? mergeOffer;
+
+    // The merge waiting for "Yes": shown in the panel (FromPanel) or under the edit row.
+    private sealed record PendingMerge(
+        int TargetId, string TargetName, IReadOnlyList<int> SourceIds, string Text, bool FromPanel);
+
+    private PendingMerge? pendingMerge;
+
     private string? message;
+    private bool messageIsSuccess;
     private bool busy;
 
     protected override async Task OnInitializedAsync()
@@ -137,6 +219,159 @@ else
         categoryPaths = ProductListHelpers.CategoryPaths(tree);
         categoryOptions = FlattenCategories(tree);
         products = await ProductService.GetAllWithUsageAsync(userId);
+
+        // Drop ids of products that no longer exist; a pending merge of a changed selection is stale.
+        var pruned = ProductMergeHelpers.PruneSelection(selected, products);
+        if (pruned.Count != selected.Count)
+        {
+            selected = pruned;
+            CancelPanelMerge();
+        }
+
+        if (mergeTargetId is { } targetId && !selected.Contains(targetId))
+        {
+            mergeTargetId = null;
+        }
+
+        if (editingId is { } id && products.All(p => p.Id != id))
+        {
+            CancelEdit();
+        }
+    }
+
+    private IEnumerable<ProductUsageInfo> SelectedProducts() =>
+        products!.Where(p => selected.Contains(p.Id));
+
+    private void ToggleSelection(int productId, bool isSelected)
+    {
+        if (isSelected)
+        {
+            selected.Add(productId);
+        }
+        else
+        {
+            selected.Remove(productId);
+            if (mergeTargetId == productId)
+            {
+                mergeTargetId = null;
+            }
+        }
+
+        CancelPanelMerge();
+    }
+
+    private void ClearSelection()
+    {
+        selected.Clear();
+        mergeTargetId = null;
+        CancelPanelMerge();
+    }
+
+    private void ChooseTarget(int productId)
+    {
+        mergeTargetId = productId;
+        CancelPanelMerge();
+    }
+
+    private void CancelPanelMerge()
+    {
+        if (pendingMerge is { FromPanel: true })
+        {
+            pendingMerge = null;
+        }
+    }
+
+    // Typing in the name input hides the merge offer of the edit row.
+    private void HideMergeOffer()
+    {
+        mergeOffer = null;
+        if (pendingMerge is { FromPanel: false })
+        {
+            pendingMerge = null;
+        }
+    }
+
+    private void AskPanelMerge()
+    {
+        if (busy || mergeTargetId is not { } targetId)
+        {
+            return;
+        }
+
+        var target = products!.First(p => p.Id == targetId);
+        var sources = SelectedProducts().Where(p => p.Id != targetId).ToList();
+        pendingMerge = CreatePendingMerge(target, sources, fromPanel: true);
+    }
+
+    private void AskOfferMerge()
+    {
+        var edited = products!.FirstOrDefault(p => p.Id == editingId);
+        if (busy || mergeOffer is null || edited is null)
+        {
+            return;
+        }
+
+        pendingMerge = CreatePendingMerge(mergeOffer, [edited], fromPanel: false);
+    }
+
+    private PendingMerge CreatePendingMerge(
+        ProductUsageInfo target, IReadOnlyList<ProductUsageInfo> sources, bool fromPanel)
+    {
+        var sourceIds = sources.Select(p => p.Id).ToList();
+        var text = ProductMergeHelpers.ConfirmationText(
+            target.Name,
+            sources.Select(p => p.Name).ToList(),
+            ProductMergeHelpers.MovingPurchases(products!, sourceIds));
+
+        return new PendingMerge(target.Id, target.Name, sourceIds, text, fromPanel);
+    }
+
+    private RenderFragment MergeConfirmation() =>
+        @<div class="alert alert-danger mt-2 mb-0" role="alert">
+            <p class="mb-2">@pendingMerge!.Text</p>
+            <button class="btn btn-sm btn-danger" disabled="@busy" @onclick="ConfirmMergeAsync">Yes</button>
+            <button class="btn btn-sm btn-secondary" disabled="@busy" @onclick="() => pendingMerge = null">No</button>
+        </div>;
+
+    private async Task ConfirmMergeAsync()
+    {
+        // A second click can arrive before the browser has disabled the button.
+        if (busy || pendingMerge is not { } merge)
+        {
+            return;
+        }
+
+        busy = true;
+        message = null;
+        messageIsSuccess = false;
+        try
+        {
+            var result = await ProductService.MergeAsync(userId, merge.TargetId, merge.SourceIds);
+            pendingMerge = null;
+
+            switch (result.Status)
+            {
+                case MergeProductsStatus.Ok:
+                    message = $"Merged into \"{merge.TargetName}\".";
+                    messageIsSuccess = true;
+                    ClearSelection();
+                    CancelEdit();
+                    break;
+                case MergeProductsStatus.NotFound:
+                    message = "Some of the selected products no longer exist. Check the selection and try again.";
+                    break;
+                default:
+                    // The page never sends an invalid selection.
+                    message = "The products could not be merged.";
+                    break;
+            }
+
+            await LoadAsync();
+        }
+        finally
+        {
+            busy = false;
+        }
     }
 
     // Enabled only for a product without purchases.
@@ -154,6 +389,7 @@ else
         editCategoryChoice = product.CategoryId is { } id ? IdText(id) : "";
         editError = null;
         message = null;
+        HideMergeOffer();
     }
 
     private void CancelEdit()
@@ -162,6 +398,7 @@ else
         editName = null;
         editCategoryChoice = null;
         editError = null;
+        HideMergeOffer();
     }
 
     private async Task SaveAsync()
@@ -182,6 +419,7 @@ else
         busy = true;
         editError = null;
         message = null;
+        HideMergeOffer();
         try
         {
             // Rename first; if it fails, the category is not changed.
@@ -192,6 +430,12 @@ else
                 if (renameStatus != ProductStatus.Ok)
                 {
                     await HandleErrorAsync(renameStatus);
+                    if (renameStatus == ProductStatus.NameTaken)
+                    {
+                        // The category chosen in the row is ignored for a merge.
+                        await FindMergeOfferAsync(productId);
+                    }
+
                     return;
                 }
 
@@ -222,6 +466,23 @@ else
         {
             busy = false;
         }
+    }
+
+    // The product that already has the typed name; reloads once if it is not in the loaded list.
+    private async Task FindMergeOfferAsync(int editedId)
+    {
+        var name = NameNormalizer.Normalize(editName);
+
+        ProductUsageInfo? Find() => products!.FirstOrDefault(p => p.Name == name && p.Id != editedId);
+
+        var existing = Find();
+        if (existing is null)
+        {
+            await LoadAsync();
+            existing = Find();
+        }
+
+        mergeOffer = editingId == editedId ? existing : null;
     }
 
     private async Task HandleErrorAsync(ProductStatus status)
@@ -259,6 +520,7 @@ else
 
         busy = true;
         message = null;
+        messageIsSuccess = false;
         try
         {
             var status = await ProductService.DeleteAsync(userId, product.Id);
