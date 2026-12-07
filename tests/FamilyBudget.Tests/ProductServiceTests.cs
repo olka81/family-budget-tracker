@@ -15,6 +15,63 @@ public class ProductServiceTests(PostgresFixture fixture) : IClassFixture<Postgr
         return (group.Id, user.Id);
     }
 
+    // ---------- Get all with usage ----------
+
+    [Fact]
+    public async Task GetAllWithUsage_ReturnsGroupProductsWithPurchaseCounts()
+    {
+        var (groupId, userId) = await CreateUserInNewGroupAsync("Group for usage counts");
+        var category = await _data.CreateCategoryAsync(groupId, "Dairy");
+        var unused = await _data.CreateProductAsync(groupId, "unused", null);
+        var once = await _data.CreateProductAsync(groupId, "once", category.Id);
+        var often = await _data.CreateProductAsync(groupId, "often", null);
+        await _data.CreatePurchaseAsync(groupId, userId, once.Id);
+        for (var i = 0; i < 3; i++)
+        {
+            await _data.CreatePurchaseAsync(groupId, userId, often.Id);
+        }
+
+        var products = await _service.GetAllWithUsageAsync(userId);
+
+        Assert.Equal(
+            [
+                new ProductUsageInfo(often.Id, "often", null, 3),
+                new ProductUsageInfo(once.Id, "once", category.Id, 1),
+                new ProductUsageInfo(unused.Id, "unused", null, 0)
+            ],
+            products);
+    }
+
+    [Fact]
+    public async Task GetAllWithUsage_IgnoresOtherGroups()
+    {
+        var (groupId, userId) = await CreateUserInNewGroupAsync("Group for own usage");
+        var (otherGroupId, otherUserId) = await CreateUserInNewGroupAsync("Other group for usage");
+        var own = await _data.CreateProductAsync(groupId, "bread", null);
+        var foreign = await _data.CreateProductAsync(otherGroupId, "bread", null);
+        var foreignOnly = await _data.CreateProductAsync(otherGroupId, "foreign only", null);
+        await _data.CreatePurchaseAsync(otherGroupId, otherUserId, foreign.Id);
+        await _data.CreatePurchaseAsync(otherGroupId, otherUserId, foreign.Id);
+        await _data.CreatePurchaseAsync(otherGroupId, otherUserId, foreignOnly.Id);
+
+        var products = await _service.GetAllWithUsageAsync(userId);
+
+        Assert.Equal([new ProductUsageInfo(own.Id, "bread", null, 0)], products);
+    }
+
+    [Fact]
+    public async Task GetAllWithUsage_OrderedByName()
+    {
+        var (groupId, userId) = await CreateUserInNewGroupAsync("Group for usage order");
+        await _data.CreateProductAsync(groupId, "cherry", null);
+        await _data.CreateProductAsync(groupId, "apple", null);
+        await _data.CreateProductAsync(groupId, "banana", null);
+
+        var products = await _service.GetAllWithUsageAsync(userId);
+
+        Assert.Equal(["apple", "banana", "cherry"], products.Select(p => p.Name));
+    }
+
     // ---------- Find or create ----------
 
     [Fact]

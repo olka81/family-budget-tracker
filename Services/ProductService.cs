@@ -26,6 +26,22 @@ public class ProductService(IDbContextFactory<FamilyBudgetDbContext> dbFactory)
             .ToListAsync();
     }
 
+    // All products of the group with their purchase counts, ordered by name. One query:
+    // the count is a correlated subquery, not a round trip per product.
+    public async Task<IReadOnlyList<ProductUsageInfo>> GetAllWithUsageAsync(int userId)
+    {
+        await using var db = await _dbFactory.CreateDbContextAsync();
+
+        var groupId = await GetGroupIdAsync(db, userId);
+
+        return await db.Products
+            .Where(p => p.FamilyGroupId == groupId)
+            .OrderBy(p => p.Name)
+            .Select(p => new ProductUsageInfo(
+                p.Id, p.Name, p.CategoryId, db.Purchases.Count(pu => pu.ProductId == p.Id)))
+            .ToListAsync();
+    }
+
     // Returns the product with this (normalized) name, creating it if it does not exist.
     // An existing product's category is never changed here.
     public async Task<FindOrCreateProductResult> FindOrCreateAsync(int userId, string? name, int? categoryId)
