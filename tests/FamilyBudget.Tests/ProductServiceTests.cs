@@ -1,3 +1,4 @@
+using FamilyBudget.Models;
 using FamilyBudget.Services;
 
 namespace FamilyBudget.Tests;
@@ -13,6 +14,261 @@ public class ProductServiceTests(PostgresFixture fixture) : IClassFixture<Postgr
         var group = await _data.CreateGroupAsync(groupName);
         var user = await _data.CreateUserAsync(group.Id);
         return (group.Id, user.Id);
+    }
+
+    // ---------- Merge ----------
+
+    // Every stored field of a purchase, to check that a merge changes only ProductId.
+    private sealed record PurchaseSnapshot(
+        int Id, int ProductId, decimal Price, decimal Quantity, PaymentMethod PaymentMethod, DateOnly Date,
+        int? StoreId, int UserId, int FamilyGroupId, string Currency, string? Notes);
+
+    private static PurchaseSnapshot Snapshot(Purchase p) =>
+        new(p.Id, p.ProductId, p.Price, p.Quantity, p.PaymentMethod, p.Date,
+            p.StoreId, p.UserId, p.FamilyGroupId, p.Currency, p.Notes);
+
+    private async Task<List<PurchaseSnapshot>> GetPurchaseSnapshotsAsync(int groupId) =>
+        (await _data.GetPurchasesAsync(groupId)).Select(Snapshot).ToList();
+
+    // A purchase whose fields all differ from the defaults.
+    private async Task<Purchase> CreateDetailedPurchaseAsync(
+        int groupId, int buyerId, int productId, int storeId, decimal price, string notes)
+    {
+        await using var db = await fixture.DbFactory.CreateDbContextAsync();
+
+        var purchase = new Purchase
+        {
+            FamilyGroupId = groupId,
+            UserId = buyerId,
+            ProductId = productId,
+            StoreId = storeId,
+            Price = price,
+            Quantity = 2.125m,
+            PaymentMethod = PaymentMethod.Cash,
+            Date = new DateOnly(2026, 3, 14),
+            Currency = "BGN",
+            Notes = notes
+        };
+        db.Purchases.Add(purchase);
+        await db.SaveChangesAsync();
+
+        return purchase;
+    }
+
+    [Fact]
+    public async Task Merge_TwoProducts_MovesPurchasesDeletesSource_TargetUnchanged()
+    {
+        var (groupId, userId) = await CreateUserInNewGroupAsync("Group for merging two");
+        var buyer = await _data.CreateUserAsync(groupId);
+        var store = await _data.CreateStoreAsync(groupId, "corner shop");
+        var targetCategory = await _data.CreateCategoryAsync(groupId, "Dairy");
+        var sourceCategory = await _data.CreateCategoryAsync(groupId, "Other");
+        var target = await _data.CreateProductAsync(groupId, "milk", targetCategory.Id);
+        var source = await _data.CreateProductAsync(groupId, "milk 3.2%", sourceCategory.Id);
+        await _data.CreatePurchaseAsync(groupId, userId, target.Id);
+        await CreateDetailedPurchaseAsync(groupId, buyer.Id, source.Id, store.Id, 1.99m, "first");
+        await CreateDetailedPurchaseAsync(groupId, buyer.Id, source.Id, store.Id, -0.50m, "discount");
+        var before = await GetPurchaseSnapshotsAsync(groupId);
+
+        var result = await _service.MergeAsync(userId, target.Id, [source.Id]);
+
+        Assert.Equal(new MergeProductsResult(MergeProductsStatus.Ok, 2), result);
+        Assert.Equal(
+            before.Select(p => p with { ProductId = target.Id }),
+            await GetPurchaseSnapshotsAsync(groupId));
+        Assert.Equal(
+            [new ProductRow(target.Id, "milk", targetCategory.Id, groupId)],
+            await _data.GetProductsAsync(groupId));
+    }
+
+    [Fact]
+    public async Task Merge_SeveralSources_MovesAllAndDeletesAll()
+    {
+        var (groupId, userId) = await CreateUserInNewGroupAsync("Group for merging several");
+        var target = await _data.CreateProductAsync(groupId, "bread", null);
+        var first = await _data.CreateProductAsync(groupId, "bread white", null);
+        var second = await _data.CreateProductAsync(groupId, "bread rye", null);
+        await _data.CreatePurchaseAsync(groupId, userId, first.Id);
+        await _data.CreatePurchaseAsync(groupId, userId, second.Id);
+        await _data.CreatePurchaseAsync(groupId, userId, second.Id);
+
+        var result = await _service.MergeAsync(userId, target.Id, [first.Id, second.Id]);
+
+        Assert.Equal(new MergeProductsResult(MergeProductsStatus.Ok, 3), result);
+        Assert.All(await _data.GetPurchasesAsync(groupId), p => Assert.Equal(target.Id, p.ProductId));
+        Assert.Equal([target.Id], (await _data.GetProductsAsync(groupId)).Select(p => p.Id));
+    }
+
+    [Fact]
+    public async Task Merge_SourceWithoutPurchases_DeletedWithZeroMoved()
+    {
+        var (groupId, userId) = await CreateUserInNewGroupAsync("Group for merging unused");
+        var target = await _data.CreateProductAsync(groupId, "eggs", null);
+        var source = await _data.CreateProductAsync(groupId, "egg", null);
+
+        var result = await _service.MergeAsync(userId, target.Id, [source.Id]);
+
+        Assert.Equal(new MergeProductsResult(MergeProductsStatus.Ok, 0), result);
+        Assert.Null(await _data.FindProductAsync(source.Id));
+        Assert.NotNull(await _data.FindProductAsync(target.Id));
+    }
+
+    [Fact]
+    public async Task Merge_OtherProductsPurchases_NotTouched()
+    {
+        var (groupId, userId) = await CreateUserInNewGroupAsync("Group for merging with bystanders");
+        var target = await _data.CreateProductAsync(groupId, "apples", null);
+        var source = await _data.CreateProductAsync(groupId, "apple", null);
+        var bystander = await _data.CreateProductAsync(groupId, "pears", null);
+        await _data.CreatePurchaseAsync(groupId, userId, source.Id);
+        var targetPurchase = await _data.CreatePurchaseAsync(groupId, userId, target.Id);
+        var bystanderPurchase = await _data.CreatePurchaseAsync(groupId, userId, bystander.Id);
+
+        await _service.MergeAsync(userId, target.Id, [source.Id]);
+
+        Assert.Equal(target.Id, (await _data.FindPurchaseAsync(targetPurchase.Id))!.ProductId);
+        Assert.Equal(bystander.Id, (await _data.FindPurchaseAsync(bystanderPurchase.Id))!.ProductId);
+        Assert.NotNull(await _data.FindProductAsync(bystander.Id));
+    }
+
+    // The state of the group before a merge that must change nothing.
+    private async Task<(List<ProductRow> Products, List<PurchaseSnapshot> Purchases)> GroupStateAsync(int groupId) =>
+        (await _data.GetProductsAsync(groupId), await GetPurchaseSnapshotsAsync(groupId));
+
+    private async Task AssertUnchangedAsync(
+        int groupId, (List<ProductRow> Products, List<PurchaseSnapshot> Purchases) before)
+    {
+        var after = await GroupStateAsync(groupId);
+        Assert.Equal(before.Products, after.Products);
+        Assert.Equal(before.Purchases, after.Purchases);
+    }
+
+    [Fact]
+    public async Task Merge_EmptySources_InvalidSelection_NothingChanges()
+    {
+        var (groupId, userId) = await CreateUserInNewGroupAsync("Group for empty merge");
+        var target = await _data.CreateProductAsync(groupId, "rice", null);
+        await _data.CreatePurchaseAsync(groupId, userId, target.Id);
+        var before = await GroupStateAsync(groupId);
+
+        var result = await _service.MergeAsync(userId, target.Id, []);
+
+        Assert.Equal(new MergeProductsResult(MergeProductsStatus.InvalidSelection, 0), result);
+        await AssertUnchangedAsync(groupId, before);
+    }
+
+    [Fact]
+    public async Task Merge_SourcesContainTarget_InvalidSelection_NothingChanges()
+    {
+        var (groupId, userId) = await CreateUserInNewGroupAsync("Group for self merge");
+        var target = await _data.CreateProductAsync(groupId, "pasta", null);
+        var source = await _data.CreateProductAsync(groupId, "spaghetti", null);
+        await _data.CreatePurchaseAsync(groupId, userId, source.Id);
+        var before = await GroupStateAsync(groupId);
+
+        var result = await _service.MergeAsync(userId, target.Id, [source.Id, target.Id]);
+
+        Assert.Equal(new MergeProductsResult(MergeProductsStatus.InvalidSelection, 0), result);
+        await AssertUnchangedAsync(groupId, before);
+    }
+
+    [Fact]
+    public async Task Merge_DuplicateSourceIds_TreatedAsOne()
+    {
+        var (groupId, userId) = await CreateUserInNewGroupAsync("Group for duplicate source ids");
+        var target = await _data.CreateProductAsync(groupId, "tea", null);
+        var source = await _data.CreateProductAsync(groupId, "green tea", null);
+        await _data.CreatePurchaseAsync(groupId, userId, source.Id);
+
+        var result = await _service.MergeAsync(userId, target.Id, [source.Id, source.Id, source.Id]);
+
+        Assert.Equal(new MergeProductsResult(MergeProductsStatus.Ok, 1), result);
+        Assert.Null(await _data.FindProductAsync(source.Id));
+        Assert.Equal(target.Id, Assert.Single(await _data.GetPurchasesAsync(groupId)).ProductId);
+    }
+
+    [Fact]
+    public async Task Merge_MissingTarget_NotFound_NothingChanges()
+    {
+        var (groupId, userId) = await CreateUserInNewGroupAsync("Group for missing target");
+        var source = await _data.CreateProductAsync(groupId, "coffee", null);
+        await _data.CreatePurchaseAsync(groupId, userId, source.Id);
+        var before = await GroupStateAsync(groupId);
+
+        var result = await _service.MergeAsync(userId, int.MaxValue, [source.Id]);
+
+        Assert.Equal(new MergeProductsResult(MergeProductsStatus.NotFound, 0), result);
+        await AssertUnchangedAsync(groupId, before);
+    }
+
+    [Fact]
+    public async Task Merge_MissingSourceAmongValid_NotFound_NothingChanges()
+    {
+        var (groupId, userId) = await CreateUserInNewGroupAsync("Group for missing source");
+        var target = await _data.CreateProductAsync(groupId, "cheese", null);
+        var source = await _data.CreateProductAsync(groupId, "gouda", null);
+        await _data.CreatePurchaseAsync(groupId, userId, source.Id);
+        var before = await GroupStateAsync(groupId);
+
+        var result = await _service.MergeAsync(userId, target.Id, [source.Id, int.MaxValue]);
+
+        Assert.Equal(new MergeProductsResult(MergeProductsStatus.NotFound, 0), result);
+        await AssertUnchangedAsync(groupId, before);
+    }
+
+    [Fact]
+    public async Task Merge_TargetOfAnotherGroup_NotFound_NothingChanges()
+    {
+        var (groupId, userId) = await CreateUserInNewGroupAsync("Group for foreign target");
+        var (otherGroupId, _) = await CreateUserInNewGroupAsync("Other group with target");
+        var source = await _data.CreateProductAsync(groupId, "juice", null);
+        await _data.CreatePurchaseAsync(groupId, userId, source.Id);
+        var foreignTarget = await _data.CreateProductAsync(otherGroupId, "juice orange", null);
+        var before = await GroupStateAsync(groupId);
+        var otherBefore = await GroupStateAsync(otherGroupId);
+
+        var result = await _service.MergeAsync(userId, foreignTarget.Id, [source.Id]);
+
+        Assert.Equal(new MergeProductsResult(MergeProductsStatus.NotFound, 0), result);
+        await AssertUnchangedAsync(groupId, before);
+        await AssertUnchangedAsync(otherGroupId, otherBefore);
+    }
+
+    [Fact]
+    public async Task Merge_SourceOfAnotherGroup_NotFound_NothingChanges()
+    {
+        var (groupId, userId) = await CreateUserInNewGroupAsync("Group for foreign source");
+        var (otherGroupId, otherUserId) = await CreateUserInNewGroupAsync("Other group with source");
+        var target = await _data.CreateProductAsync(groupId, "water", null);
+        var ownSource = await _data.CreateProductAsync(groupId, "still water", null);
+        await _data.CreatePurchaseAsync(groupId, userId, ownSource.Id);
+        var foreignSource = await _data.CreateProductAsync(otherGroupId, "sparkling water", null);
+        await _data.CreatePurchaseAsync(otherGroupId, otherUserId, foreignSource.Id);
+        var before = await GroupStateAsync(groupId);
+        var otherBefore = await GroupStateAsync(otherGroupId);
+
+        var result = await _service.MergeAsync(userId, target.Id, [ownSource.Id, foreignSource.Id]);
+
+        Assert.Equal(new MergeProductsResult(MergeProductsStatus.NotFound, 0), result);
+        await AssertUnchangedAsync(groupId, before);
+        await AssertUnchangedAsync(otherGroupId, otherBefore);
+    }
+
+    [Fact]
+    public async Task Merge_ThenFindOrCreateMergedAwayName_CreatesNewProduct()
+    {
+        var (groupId, userId) = await CreateUserInNewGroupAsync("Group for merged-away name");
+        var target = await _data.CreateProductAsync(groupId, "yogurt", null);
+        var source = await _data.CreateProductAsync(groupId, "yoghurt", null);
+        await _service.MergeAsync(userId, target.Id, [source.Id]);
+
+        var result = await _service.FindOrCreateAsync(userId, "Yoghurt", null);
+
+        Assert.Equal(ProductStatus.Ok, result.Status);
+        Assert.True(result.Created);
+        Assert.NotEqual(source.Id, result.Product!.Id);
+        Assert.NotEqual(target.Id, result.Product.Id);
+        Assert.Equal(["yoghurt", "yogurt"], (await _data.GetProductsAsync(groupId)).Select(p => p.Name).Order());
     }
 
     // ---------- Get all with usage ----------

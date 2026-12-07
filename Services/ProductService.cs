@@ -189,6 +189,57 @@ public class ProductService(IDbContextFactory<FamilyBudgetDbContext> dbFactory)
         return ProductStatus.Ok;
     }
 
+    // Moves every purchase of the sources to the target and deletes the sources, all or nothing.
+    // The target keeps its name and category. Duplicate source ids are ignored.
+    public async Task<MergeProductsResult> MergeAsync(int userId, int targetId, IReadOnlyCollection<int> sourceIds)
+    {
+        var sources = sourceIds.Distinct().ToArray();
+        if (sources.Length == 0 || sources.Contains(targetId))
+        {
+            return new MergeProductsResult(MergeProductsStatus.InvalidSelection, 0);
+        }
+
+        await using var db = await _dbFactory.CreateDbContextAsync();
+
+        var groupId = await GetGroupIdAsync(db, userId);
+
+        await using var transaction = await db.Database.BeginTransactionAsync();
+
+        // Locks the target and the sources until the commit, and returns the ids found in this
+        // group. A purchase being added to a source waits here and then fails on the foreign key;
+        // the target is locked too, so it cannot be deleted between this check and the update.
+        // ORDER BY: overlapping merges take the locks in the same order and cannot deadlock.
+        int[] ids = [targetId, .. sources];
+        var found = await db.Database
+            .SqlQuery<int>(
+                $"""
+                SELECT "Id" AS "Value" FROM "Products"
+                WHERE "FamilyGroupId" = {groupId} AND "Id" = ANY({ids})
+                ORDER BY "Id"
+                FOR UPDATE
+                """)
+            .ToListAsync();
+
+        if (found.Count != ids.Length)
+        {
+            // Disposing the transaction rolls it back; nothing was changed.
+            return new MergeProductsResult(MergeProductsStatus.NotFound, 0);
+        }
+
+        // Set-based: only ProductId changes, every other field of the purchases stays as it is.
+        var moved = await db.Purchases
+            .Where(p => sources.Contains(p.ProductId))
+            .ExecuteUpdateAsync(s => s.SetProperty(p => p.ProductId, targetId));
+
+        await db.Products
+            .Where(p => sources.Contains(p.Id))
+            .ExecuteDeleteAsync();
+
+        await transaction.CommitAsync();
+
+        return new MergeProductsResult(MergeProductsStatus.Ok, moved);
+    }
+
     private static Task<int> GetGroupIdAsync(FamilyBudgetDbContext db, int userId) =>
         db.Users
             .Where(u => u.Id == userId)
