@@ -12,6 +12,11 @@ public static class DecimalFormat
     // Up to 3 decimal places, no trailing zeros.
     public static string Quantity(decimal value) => Format(value, 3, "0.###");
 
+    // A share (0.25 = 25 %) as a percentage with exactly 1 decimal place, e.g. "25.0%";
+    // "—" for an undefined share (null).
+    public static string Percent(decimal? share) =>
+        share is { } value ? Format(value * 100m, 1, "0.0") + "%" : "—";
+
     private static string Format(decimal value, int decimals, string format)
     {
         var rounded = Math.Round(value, decimals, MidpointRounding.AwayFromZero);

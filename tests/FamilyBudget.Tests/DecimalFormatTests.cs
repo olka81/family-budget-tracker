@@ -37,6 +37,37 @@ public class DecimalFormatTests
         return data;
     }
 
+    public static TheoryData<string, decimal, string> PercentCases()
+    {
+        var data = new TheoryData<string, decimal, string>();
+        foreach (var culture in Cultures)
+        {
+            data.Add(culture, 0.25m, "25.0%");
+            data.Add(culture, 1m / 3m, "33.3%");
+            data.Add(culture, -0.05m, "-5.0%");
+            data.Add(culture, -0.0001m, "0.0%");
+            data.Add(culture, 0.12345m, "12.3%");
+            data.Add(culture, 0.12355m, "12.4%");
+            data.Add(culture, 1m, "100.0%");
+            data.Add(culture, 0m, "0.0%");
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(PercentCases))]
+    public void Percent_FormatsShareWithOneDecimal(string culture, decimal share, string expected)
+    {
+        Assert.Equal(expected, UnderCulture(culture, () => DecimalFormat.Percent(share)));
+    }
+
+    [Fact]
+    public void Percent_Null_IsDash()
+    {
+        Assert.Equal("—", DecimalFormat.Percent(null));
+    }
+
     [Theory]
     [MemberData(nameof(MoneyCases))]
     public void Money_RoundsAwayFromZeroToTwoDecimals(string culture, decimal value, string expected)

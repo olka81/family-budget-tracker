@@ -1,0 +1,276 @@
+@page "/reports"
+@rendermode InteractiveServer
+@attribute [Authorize]
+@using System.Globalization
+@using System.Security.Claims
+@using FamilyBudget.Services
+@inject ReportService ReportService
+@inject NavigationManager Navigation
+@inject IJSRuntime JS
+
+<PageTitle>Reports</PageTitle>
+
+<h1>Spending by category</h1>
+
+@if (report is null)
+{
+    <p><em>Loading...</em></p>
+}
+else
+{
+    <div class="d-flex flex-wrap align-items-end gap-2 mb-2">
+        <div>
+            <label class="form-label mb-0" for="period-from">From</label>
+            <input id="period-from" type="date" max="9999-12-31" class="form-control" @bind="from" />
+        </div>
+        <div>
+            <label class="form-label mb-0" for="period-to">To</label>
+            <input id="period-to" type="date" max="9999-12-31" class="form-control" @bind="to" />
+        </div>
+        <button class="btn btn-secondary" disabled="@busy" @onclick="ShowAsync">Show</button>
+        <button class="btn btn-outline-secondary" disabled="@busy"
+                @onclick="() => QuickAsync(ReportPageHelpers.ThisMonth)">This month</button>
+        <button class="btn btn-outline-secondary" disabled="@busy"
+                @onclick="() => QuickAsync(ReportPageHelpers.LastMonth)">Last month</button>
+        <button class="btn btn-outline-secondary" disabled="@busy"
+                @onclick="() => QuickAsync(ReportPageHelpers.ThisYear)">This year</button>
+    </div>
+
+    @if (shownPeriod is { } period)
+    {
+        <p>
+            @FormatDate(period.From) – @FormatDate(period.To)
+            · <a href="@PurchaseFormHelpers.ListUrl(period)">Purchases for this period</a>
+        </p>
+    }
+
+    @if (message is not null)
+    {
+        <div class="alert alert-warning" role="status">@message</div>
+    }
+
+    <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+        <button class="btn btn-sm btn-outline-secondary" @onclick="ExpandAll">Expand all</button>
+        <button class="btn btn-sm btn-outline-secondary" @onclick="CollapseAll">Collapse all</button>
+        <div class="form-check ms-2">
+            <input id="hide-empty" type="checkbox" class="form-check-input" @bind="hideEmpty" />
+            <label class="form-check-label" for="hide-empty">Hide empty categories</label>
+        </div>
+    </div>
+
+    @if (report.PurchaseCount == 0)
+    {
+        <p>No purchases in this period.</p>
+    }
+
+    <div class="table-responsive">
+        <table class="table table-sm">
+            <thead>
+                <tr>
+                    <th>Category</th>
+                    <th class="text-end">Amount</th>
+                    <th class="text-end">Purchases</th>
+                    <th class="text-end">% of total</th>
+                    <th class="text-end">% of parent</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var visible in ReportPageHelpers.VisibleRows(report.Rows, expanded, hideEmpty))
+                {
+                    var row = visible.Row;
+                    <tr>
+                        <td style="padding-left: @(visible.Depth * 24 + 4)px">
+                            @if (visible.HasToggle)
+                            {
+                                <button class="btn btn-link btn-sm p-0 text-decoration-none" style="width: 20px"
+                                        aria-label="@(visible.IsExpanded ? "Collapse" : "Expand")"
+                                        aria-expanded="@(visible.IsExpanded ? "true" : "false")"
+                                        @onclick="() => Toggle(row)">@(visible.IsExpanded ? "▾" : "▸")</button>
+                            }
+                            else
+                            {
+                                @* Keeps the labels aligned with the rows that have a toggle. *@
+                                <span class="d-inline-block" style="width: 20px"></span>
+                            }
+                            <span class="@(row.Kind == ReportRowKind.Category ? "" : "fst-italic")">@ReportPageHelpers.Label(row)</span>
+                        </td>
+                        <td class="text-end">@DecimalFormat.Money(row.Total)</td>
+                        <td class="text-end">@row.PurchaseCount</td>
+                        <td class="text-end">@DecimalFormat.Percent(row.ShareOfTotal)</td>
+                        <td class="text-end">@DecimalFormat.Percent(row.ShareOfParent)</td>
+                    </tr>
+                }
+                <tr class="fw-bold">
+                    <td style="padding-left: 4px"><span class="d-inline-block" style="width: 20px"></span>Total</td>
+                    <td class="text-end">@DecimalFormat.Money(report.Total)</td>
+                    <td class="text-end">@report.PurchaseCount</td>
+                    <td class="text-end">@DecimalFormat.Percent(report.Total > 0 ? 1m : null)</td>
+                    <td></td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+}
+
+@code {
+    private const string DateFormat = "yyyy-MM-dd";
+
+    [CascadingParameter]
+    private Task<AuthenticationState> AuthenticationStateTask { get; set; } = default!;
+
+    // The period to show. Strings: a malformed DateOnly in the query would throw, while here it
+    // is just ignored; an invalid period means the current month.
+    [SupplyParameterFromQuery(Name = "from")]
+    private string? FromText { get; set; }
+
+    [SupplyParameterFromQuery(Name = "to")]
+    private string? ToText { get; set; }
+
+    private int userId;
+    private Period? requestedPeriod;
+
+    // The period last loaded; the purchases link carries this one, not unapplied input edits.
+    private Period? shownPeriod;
+    private DateOnly? from;
+    private DateOnly? to;
+    private CategoryReport? report;
+    private string? message;
+    private bool busy;
+
+    // Kept by category id across periods; neither is in the URL.
+    private readonly HashSet<int> expanded = [];
+    private bool hideEmpty;
+
+    protected override async Task OnInitializedAsync()
+    {
+        // The user id comes from the authentication state only, never from user input.
+        var authState = await AuthenticationStateTask;
+        userId = int.Parse(authState.User.FindFirstValue(ClaimTypes.NameIdentifier)!);
+    }
+
+    protected override void OnParametersSet()
+    {
+        requestedPeriod = PeriodQuery.Parse(FromText, ToText);
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        // The URL changed while the page was open (back/forward, the "Reports" menu link):
+        // load the period it asks for. Before the first load (shownPeriod is null)
+        // OnAfterRenderAsync does it; after "Show" the period is already loaded.
+        if (shownPeriod is null)
+        {
+            return;
+        }
+
+        var period = requestedPeriod ?? ReportPageHelpers.ThisMonth(await TodayAsync());
+        if (period != shownPeriod)
+        {
+            await LoadAsync(period);
+        }
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender)
+        {
+            return;
+        }
+
+        var period = requestedPeriod ?? ReportPageHelpers.ThisMonth(await TodayAsync());
+        await LoadAsync(period);
+        StateHasChanged();
+    }
+
+    // The browser's local date, not the server's. JS interop works only after the first
+    // interactive render.
+    private async Task<DateOnly> TodayAsync() =>
+        DateOnly.ParseExact(
+            await JS.InvokeAsync<string>("familyBudget.getLocalDate"), DateFormat, CultureInfo.InvariantCulture);
+
+    private async Task LoadAsync(Period period)
+    {
+        var result = await ReportService.GetCategoryReportAsync(userId, period.From, period.To);
+        if (result.Status != ReportStatus.Ok)
+        {
+            // Cannot happen after the page's own check; kept for safety.
+            message = "“From” must not be later than “To”.";
+            return;
+        }
+
+        report = result;
+        shownPeriod = period;
+        from = period.From;
+        to = period.To;
+    }
+
+    private async Task ShowAsync()
+    {
+        if (busy)
+        {
+            return;
+        }
+
+        message = null;
+        if (from is not { } fromDate || to is not { } toDate)
+        {
+            message = "Choose both dates.";
+            return;
+        }
+
+        if (fromDate > toDate)
+        {
+            message = "“From” must not be later than “To”.";
+            return;
+        }
+
+        busy = true;
+        try
+        {
+            var period = new Period(fromDate, toDate);
+            await LoadAsync(period);
+
+            // Keep the period in the URL, so that a reload or "Back" shows it again.
+            Navigation.NavigateTo($"/reports?{PeriodQuery.ToQuery(period)}", replace: true);
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    // A quick button sets both inputs and then does exactly what "Show" does.
+    private async Task QuickAsync(Func<DateOnly, Period> periodFor)
+    {
+        if (busy)
+        {
+            return;
+        }
+
+        var period = periodFor(await TodayAsync());
+        from = period.From;
+        to = period.To;
+        await ShowAsync();
+    }
+
+    private void Toggle(ReportRow row)
+    {
+        var id = row.CategoryId!.Value;
+        if (!expanded.Remove(id))
+        {
+            expanded.Add(id);
+        }
+    }
+
+    private void ExpandAll()
+    {
+        if (report is not null)
+        {
+            expanded.UnionWith(ReportPageHelpers.ExpandableIds(report.Rows));
+        }
+    }
+
+    private void CollapseAll() => expanded.Clear();
+
+    private static string FormatDate(DateOnly date) => date.ToString(DateFormat, CultureInfo.InvariantCulture);
+}
