@@ -1,0 +1,283 @@
+@page "/products"
+@rendermode InteractiveServer
+@attribute [Authorize]
+@using System.Security.Claims
+@using FamilyBudget.Services
+@using static FamilyBudget.Services.PurchaseFormHelpers
+@inject ProductService ProductService
+@inject CategoryService CategoryService
+
+<PageTitle>Products</PageTitle>
+
+<h1>Products</h1>
+
+@if (products is null)
+{
+    <p><em>Loading...</em></p>
+}
+else
+{
+    @if (message is not null)
+    {
+        <div class="alert alert-warning" role="status">@message</div>
+    }
+
+    <div class="mb-2" style="max-width: 30rem">
+        <label class="form-label mb-0" for="product-filter">Filter</label>
+        <input id="product-filter" class="form-control" autocomplete="off" placeholder="Part of the name"
+               @bind="filter" @bind:event="oninput" />
+    </div>
+
+    var shown = products.Where(p => ProductListHelpers.MatchesFilter(p.Name, filter)).ToList();
+
+    <p>@shown.Count products</p>
+
+    @if (products.Count == 0)
+    {
+        <p>No products yet. Products are created when you add purchases.</p>
+    }
+    else if (shown.Count == 0)
+    {
+        <p>No products match the filter.</p>
+    }
+    else
+    {
+        <div class="table-responsive">
+            <table class="table table-sm align-top">
+                <thead>
+                    <tr>
+                        <th>Product</th>
+                        <th>Category</th>
+                        <th class="text-end">Purchases</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var product in shown)
+                    {
+                        <tr @key="product.Id">
+                            @if (editingId == product.Id)
+                            {
+                                <td>
+                                    <input class="form-control form-control-sm" autocomplete="off" aria-label="Product name"
+                                           @bind="editName" @bind:event="oninput" />
+                                    @if (editError is not null)
+                                    {
+                                        <div class="text-danger small">@editError</div>
+                                    }
+                                </td>
+                                <td>
+                                    <select class="form-select form-select-sm" aria-label="Category" @bind="editCategoryChoice">
+                                        <option value="">— no category —</option>
+                                        @foreach (var category in categoryOptions)
+                                        {
+                                            <option @key="category.Id" value="@IdText(category.Id)">@category.Label</option>
+                                        }
+                                    </select>
+                                </td>
+                                <td class="text-end">@product.PurchaseCount</td>
+                                <td class="text-nowrap">
+                                    <button class="btn btn-sm btn-primary" disabled="@busy" @onclick="SaveAsync">Save</button>
+                                    <button class="btn btn-sm btn-secondary" disabled="@busy" @onclick="CancelEdit">Cancel</button>
+                                    @DeleteButton(product)
+                                </td>
+                            }
+                            else
+                            {
+                                <td>@product.Name</td>
+                                <td>@ProductListHelpers.PathOf(categoryPaths, product.CategoryId)</td>
+                                <td class="text-end">@product.PurchaseCount</td>
+                                <td class="text-nowrap">
+                                    <button class="btn btn-sm btn-outline-secondary" disabled="@busy"
+                                            @onclick="() => StartEdit(product)">Edit</button>
+                                    @DeleteButton(product)
+                                </td>
+                            }
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+}
+
+@code {
+    [CascadingParameter]
+    private Task<AuthenticationState> AuthenticationStateTask { get; set; } = default!;
+
+    private int userId;
+    private IReadOnlyList<ProductUsageInfo>? products;
+    private IReadOnlyDictionary<int, string> categoryPaths = new Dictionary<int, string>();
+    private IReadOnlyList<CategoryOption> categoryOptions = [];
+
+    // Kept across reloads: the list is filtered in memory on every input.
+    private string? filter;
+
+    // Only one row is edited at a time; null = no row in edit mode.
+    private int? editingId;
+    private string? editName;
+    private string? editCategoryChoice;
+    private string? editError;
+
+    private string? message;
+    private bool busy;
+
+    protected override async Task OnInitializedAsync()
+    {
+        // The user id comes from the authentication state only, never from user input.
+        var authState = await AuthenticationStateTask;
+        userId = int.Parse(authState.User.FindFirstValue(ClaimTypes.NameIdentifier)!);
+
+        await LoadAsync();
+    }
+
+    private async Task LoadAsync()
+    {
+        var tree = await CategoryService.GetTreeAsync(userId);
+        categoryPaths = ProductListHelpers.CategoryPaths(tree);
+        categoryOptions = FlattenCategories(tree);
+        products = await ProductService.GetAllWithUsageAsync(userId);
+    }
+
+    // Enabled only for a product without purchases.
+    private RenderFragment DeleteButton(ProductUsageInfo product) =>
+        @<button class="btn btn-sm btn-outline-danger"
+                 disabled="@(busy || product.PurchaseCount > 0)"
+                 title="@(product.PurchaseCount > 0 ? "Used in purchases" : null)"
+                 @onclick="() => DeleteAsync(product)">Delete</button>;
+
+    // Starting another edit replaces the current one.
+    private void StartEdit(ProductUsageInfo product)
+    {
+        editingId = product.Id;
+        editName = product.Name;
+        editCategoryChoice = product.CategoryId is { } id ? IdText(id) : "";
+        editError = null;
+        message = null;
+    }
+
+    private void CancelEdit()
+    {
+        editingId = null;
+        editName = null;
+        editCategoryChoice = null;
+        editError = null;
+    }
+
+    private async Task SaveAsync()
+    {
+        // A second click can arrive before the browser has disabled the button.
+        if (busy || editingId is not { } productId)
+        {
+            return;
+        }
+
+        var product = products!.FirstOrDefault(p => p.Id == productId);
+        if (product is null)
+        {
+            CancelEdit();
+            return;
+        }
+
+        busy = true;
+        editError = null;
+        message = null;
+        try
+        {
+            // Rename first; if it fails, the category is not changed.
+            var renamed = false;
+            if (NameNormalizer.Normalize(editName) != product.Name)
+            {
+                var renameStatus = await ProductService.RenameAsync(userId, productId, editName);
+                if (renameStatus != ProductStatus.Ok)
+                {
+                    await HandleErrorAsync(renameStatus);
+                    return;
+                }
+
+                renamed = true;
+            }
+
+            var categoryId = ParseId(editCategoryChoice);
+            if (categoryId != product.CategoryId)
+            {
+                var categoryStatus = await ProductService.SetCategoryAsync(userId, productId, categoryId);
+                if (categoryStatus != ProductStatus.Ok)
+                {
+                    if (renamed)
+                    {
+                        // The new name is already saved: show it, keep the edit row open.
+                        await LoadAsync();
+                    }
+
+                    await HandleErrorAsync(categoryStatus);
+                    return;
+                }
+            }
+
+            CancelEdit();
+            await LoadAsync();
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    private async Task HandleErrorAsync(ProductStatus status)
+    {
+        switch (status)
+        {
+            case ProductStatus.EmptyName:
+                editError = "Enter a product name.";
+                break;
+            case ProductStatus.NameTaken:
+                editError = "A product with this name already exists.";
+                break;
+            case ProductStatus.CategoryNotFound:
+                editError = "This category no longer exists. Choose another one.";
+                break;
+            case ProductStatus.NotFound:
+                // Deleted in the meantime (e.g. by another member of the group).
+                CancelEdit();
+                message = "This product no longer exists.";
+                await LoadAsync();
+                break;
+            default:
+                editError = "The product could not be saved.";
+                break;
+        }
+    }
+
+    // No confirmation: only an unused product (a name and a category) can be deleted.
+    private async Task DeleteAsync(ProductUsageInfo product)
+    {
+        if (busy)
+        {
+            return;
+        }
+
+        busy = true;
+        message = null;
+        try
+        {
+            var status = await ProductService.DeleteAsync(userId, product.Id);
+            if (status == ProductStatus.InUse)
+            {
+                // A purchase of this product was added meanwhile.
+                message = "This product is used in purchases and cannot be deleted.";
+            }
+
+            if (editingId == product.Id && status != ProductStatus.InUse)
+            {
+                CancelEdit();
+            }
+
+            await LoadAsync();
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+}
